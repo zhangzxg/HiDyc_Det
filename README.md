@@ -6,7 +6,6 @@ Applied Sciences · applsci-4692508 · VisDrone2019-DET
 
 - [Modified tasks.py](ultralytics/nn/tasks.py) integrates C3k2_PHCA, BDCF and Detect_DSC_Head directly in parse_model for Ultralytics 8.3.9.
 - Keep PHCA.py, BDCF.py and DSCHead.py beside tasks.py.
-- [Full model](configs/yolo11n-full.yaml) and [ablation configurations](configs/) use this parser. Run the scripts from this directory in a fresh virtual environment. If another ultralytics checkout is on PYTHONPATH, remove that entry first.
 
 ## What is included
 
