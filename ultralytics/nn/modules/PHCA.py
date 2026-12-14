@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Modified for PHCA-v3: Progressive Hybrid Context Attention
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -6,22 +9,15 @@ from timm.layers import DropPath
 from torch import Tensor
 from ultralytics.nn.modules.block import C3k, C3k2
 
+__all__ = [
+    'PHCA_Block',
+    'C3k_PHCA', 'C3k2_PHCA'
+]
 
 
-__all__ = ['PHCA_Block', 'C3k_PHCA', 'C3k2_PHCA']
-
-class C3k_PHCA(C3k):
-    def __init__(self, c1, c2, n=1, stage=None, shortcut=False, g=1, e=0.5, k=3):
-        super().__init__(c1, c2, n, shortcut, g, e, k)
-        c_ = int(c2 * e)  # hidden channels
-        self.m = nn.Sequential(*(PHCA_Block(c_, stage) for _ in range(n)))
-
-class C3k2_PHCA(C3k2):
-    def __init__(self, c1, c2, n=1, stage=None, c3k=False, e=0.5, g=1, shortcut=True):
-        super().__init__(c1, c2, n, c3k, e, g, shortcut)
-        self.m = nn.ModuleList(C3k_PHCA(self.c, self.c, 2, stage, shortcut, g) if c3k else PHCA_Block(self.c, stage) for _ in range(n))
-
-
+# =========================================================
+# Basic anti-aliasing downsampling
+# =========================================================
 
 def get_pad_layer(pad_type):
     if pad_type in ['refl', 'reflect']:
@@ -94,7 +90,17 @@ class BlurPool(nn.Module):
         )
 
 
+# =========================================================
+# Branch 1: Detail-Gated Attention
+# =========================================================
+
 class DetailGatedAttention(nn.Module):
+    """
+    Detail-Gated Attention, DGA.
+
+    It generates point-wise gated responses to enhance discriminative
+    detail information.
+    """
     def __init__(self, dim, norm_layer, act_layer):
         super().__init__()
 
@@ -113,8 +119,17 @@ class DetailGatedAttention(nn.Module):
         return out
 
 
+# =========================================================
+# Branch 2: Local Perception Attention
+# =========================================================
 
 class LocalPerceptionAttention(nn.Module):
+    """
+    Local Perception Attention, LPA.
+
+    It captures local spatial perception using a lightweight 3x3
+    convolutional operation.
+    """
     def __init__(self, dim, norm_layer, act_layer):
         super().__init__()
 
@@ -129,8 +144,20 @@ class LocalPerceptionAttention(nn.Module):
         return out
 
 
+# =========================================================
+# Branch 3: Regional Dilated Context Module
+# =========================================================
 
 class RegionalDilatedContextModule(nn.Module):
+    """
+    Regional Dilated Context Module, RDCM.
+
+    PHCA-v3 modification:
+    1. BlurPool stride is changed from 3 to 2 to preserve higher-resolution
+       regional context for small-object detection.
+    2. A dilated depth-wise context path is introduced with zero-initialized
+       learnable scaling.
+    """
     def __init__(self, channel, att_kernel, norm_layer):
         super().__init__()
 
@@ -140,6 +167,9 @@ class RegionalDilatedContextModule(nn.Module):
         self.gate_fn = nn.Sigmoid()
 
         self.max_m1 = nn.MaxPool2d(kernel_size=3, stride=1, padding=1)
+
+        # PHCA-v3 key modification:
+        # stride=2 preserves more spatial detail than stride=3.
         self.max_m2 = BlurPool(channel, stride=2)
 
         self.H_att1 = nn.Conv2d(
@@ -182,6 +212,7 @@ class RegionalDilatedContextModule(nn.Module):
             bias=False
         )
 
+        # Additional regional dilated context path.
         self.dilated_context = nn.Conv2d(
             channel,
             channel,
@@ -193,6 +224,8 @@ class RegionalDilatedContextModule(nn.Module):
             bias=False
         )
 
+        # Zero initialization makes the dilated path adaptively learned
+        # instead of forcibly changing the original attention distribution.
         self.dilate_gamma = nn.Parameter(torch.tensor(0.0))
 
         self.norm = norm_layer(channel)
@@ -259,8 +292,14 @@ class RegionalDilatedContextModule(nn.Module):
         return x.permute(0, 1, 3, 2)
 
 
+# =========================================================
+# Branch 4: Stage-Aware Global Mixer
+# =========================================================
 
 class GlobalSelfAttention(nn.Module):
+    """
+    Lightweight global self-attention.
+    """
     def __init__(self,
                  dim,
                  head_dim=4,
@@ -314,6 +353,9 @@ class GlobalSelfAttention(nn.Module):
 
 
 class DownsampledGlobalAttention(nn.Module):
+    """
+    Downsampled global attention for intermediate stages.
+    """
     def __init__(self, dim, norm_layer):
         super().__init__()
 
@@ -340,6 +382,9 @@ class DownsampledGlobalAttention(nn.Module):
 
 
 class PoolGuidedGlobalMixer(nn.Module):
+    """
+    Pool-guided global mixer for shallow stages.
+    """
     def __init__(self, dim, act_layer):
         super().__init__()
 
@@ -420,6 +465,12 @@ class PoolGuidedGlobalMixer(nn.Module):
 
 
 class StageAwareGlobalMixer(nn.Module):
+    """
+    Stage-Aware Global Mixer, SAGM.
+
+    It selects different global modeling strategies according to the
+    current feature stage.
+    """
     def __init__(self, dim, stage, norm_layer, act_layer):
         super().__init__()
 
@@ -444,7 +495,18 @@ class StageAwareGlobalMixer(nn.Module):
         return out
 
 
+# =========================================================
+# Scale-Aware Branch Fusion
+# =========================================================
+
 class ScaleAwareBranchFusion(nn.Module):
+    """
+    Scale-Aware Branch Fusion, SABF.
+
+    It adaptively recalibrates the four branch outputs before concatenation.
+    The zero-initialized gamma makes the initial behavior equivalent to
+    ordinary concatenation.
+    """
     def __init__(self, dim, branch_num=4, reduction=16, act_layer=nn.SiLU):
         super().__init__()
 
@@ -463,6 +525,8 @@ class ScaleAwareBranchFusion(nn.Module):
 
         self.softmax = nn.Softmax(dim=1)
 
+        # PHCA-v3: zero initialization.
+        # Initial state: scale = 1, equivalent to direct concatenation.
         self.gamma = nn.Parameter(torch.tensor(0.0))
 
     def forward(self, xs):
@@ -482,85 +546,65 @@ class ScaleAwareBranchFusion(nn.Module):
         return out
 
 
+# =========================================================
+# PHCA-v3 Main Block
+# =========================================================
+
 class PHCA_Block(nn.Module):
-    def __init__(self,
-                 dim,
-                 stage,
-                 att_kernel=11,
-                 mlp_ratio=2.0,
-                 drop_path=0.0,
-                 act_layer=nn.SiLU,
-                 norm_layer=nn.BatchNorm2d):
+    """
+    PHCA-v3: Progressive Hybrid Context Attention.
+
+    Four sub-branches:
+    1. Detail-Gated Attention, DGA
+    2. Local Perception Attention, LPA
+    3. Regional Dilated Context Module, RDCM
+    4. Stage-Aware Global Mixer, SAGM
+    """
+    def __init__(self, dim, stage, att_kernel=11, mlp_ratio=2.0, drop_path=0.0, act_layer=nn.SiLU, norm_layer=nn.BatchNorm2d, ablation='full'):
         super().__init__()
-
         assert dim % 4 == 0, f'PHCA_Block requires dim to be divisible by 4, but got dim={dim}.'
-
         self.stage = stage
         self.dim_split = dim // 4
-
         mlp_hidden_dim = int(dim * mlp_ratio)
-
-        self.mlp = nn.Sequential(
-            nn.Conv2d(dim, mlp_hidden_dim, kernel_size=1, bias=False),
-            norm_layer(mlp_hidden_dim),
-            act_layer(),
-            nn.Conv2d(mlp_hidden_dim, dim, kernel_size=1, bias=False)
-        )
-
-        self.dga = DetailGatedAttention(
-            self.dim_split,
-            norm_layer,
-            act_layer
-        )
-
-        self.lpa = LocalPerceptionAttention(
-            self.dim_split,
-            norm_layer,
-            act_layer
-        )
-
-        self.rdcm = RegionalDilatedContextModule(
-            self.dim_split,
-            att_kernel,
-            norm_layer
-        )
-
-        self.sagm = StageAwareGlobalMixer(
-            self.dim_split,
-            stage,
-            norm_layer,
-            act_layer
-        )
+        self.mlp = nn.Sequential(nn.Conv2d(dim, mlp_hidden_dim, kernel_size=1, bias=False), norm_layer(mlp_hidden_dim), act_layer(), nn.Conv2d(mlp_hidden_dim, dim, kernel_size=1, bias=False))
+        self.dga = DetailGatedAttention(self.dim_split, norm_layer, act_layer)
+        self.lpa = LocalPerceptionAttention(self.dim_split, norm_layer, act_layer)
+        self.rdcm = RegionalDilatedContextModule(self.dim_split, att_kernel, norm_layer)
+        self.sagm = StageAwareGlobalMixer(self.dim_split, stage, norm_layer, act_layer)
         self.local_alpha = nn.Parameter(torch.tensor(0.0))
         self.context_alpha = nn.Parameter(torch.tensor(0.0))
-
-        self.branch_fusion = ScaleAwareBranchFusion(
-            dim=dim,
-            branch_num=4,
-            reduction=16,
-            act_layer=act_layer
-        )
-
+        self.branch_fusion = ScaleAwareBranchFusion(dim=dim, branch_num=4, reduction=16, act_layer=act_layer)
         self.norm1 = norm_layer(dim)
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
+        disabled = {'full': (), 'no-dga': ('dga',), 'no-lpa': ('lpa', 'local_alpha'), 'no-rdcm': ('rdcm', 'context_alpha'), 'no-sagm': ('sagm',), 'no-sabf': ('branch_fusion',)}
+        for name in disabled[ablation]:
+            setattr(self, name, None)
+        self.phca_ablation = ablation
 
     def forward(self, x: Tensor) -> Tensor:
         shortcut = x
-
-        x1, x2, x3, x4 = torch.split(
-            x,
-            [self.dim_split, self.dim_split, self.dim_split, self.dim_split],
-            dim=1
-        )
-        x1 = x1 + self.dga(x1)
-
-        x2 = self.lpa(x2) + self.local_alpha * x2
-
-        x3 = self.rdcm(x3) + self.context_alpha * x3
-
-        x4 = self.sagm(x4)
-        x_att = self.branch_fusion([x1, x2, x3, x4])
-
+        (x1, x2, x3, x4) = torch.split(x, [self.dim_split, self.dim_split, self.dim_split, self.dim_split], dim=1)
+        if self.dga is not None:
+            x1 = x1 + self.dga(x1)
+        if self.lpa is not None:
+            x2 = self.lpa(x2) + self.local_alpha * x2
+        if self.rdcm is not None:
+            x3 = self.rdcm(x3) + self.context_alpha * x3
+        if self.sagm is not None:
+            x4 = self.sagm(x4)
+        x_att = torch.cat([x1, x2, x3, x4], dim=1) if self.branch_fusion is None else self.branch_fusion([x1, x2, x3, x4])
         out = shortcut + self.norm1(self.drop_path(self.mlp(x_att)))
-
         return out
+
+
+class C3k_PHCA(C3k):
+    def __init__(self, c1, c2, n=1, stage=None, shortcut=False, g=1, e=0.5, k=3, ablation='full'):
+        super().__init__(c1, c2, n, shortcut, g, e, k)
+        c_ = int(c2 * e)
+        self.m = nn.Sequential(*(PHCA_Block(c_, stage, ablation=ablation) for _ in range(n)))
+
+
+class C3k2_PHCA(C3k2):
+    def __init__(self, c1, c2, n=1, stage=None, c3k=False, e=0.5, g=1, shortcut=True, ablation='full'):
+        super().__init__(c1, c2, n, c3k, e, g, shortcut)
+        self.m = nn.ModuleList((C3k_PHCA(self.c, self.c, 2, stage, shortcut, g, ablation=ablation) if c3k else PHCA_Block(self.c, stage, ablation=ablation) for _ in range(n)))

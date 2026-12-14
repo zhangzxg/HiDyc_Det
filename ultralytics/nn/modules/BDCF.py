@@ -1,16 +1,33 @@
+"""Bidirectional fusion, including the optional matched parallel control."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .conv import Conv
-
+from ultralytics.nn.modules.conv import Conv
 
 def AlignResize(x, size, align_corners=False):
+    """
+    Spatial alignment operation used in BDCF.
+    It aligns one branch feature to the spatial size of the target branch.
+    """
     return F.interpolate(
         x, size=size, mode='bilinear', align_corners=align_corners
     )
 
 
 class GatedContextUnit(nn.Module):
+    """
+    GCU: Gated Context Unit.
+
+    It performs target-response-guided cross-scale compensation.
+    The compensation strength is modulated by a residual compensation gate:
+
+        comp_weight = 1 + gamma * (2 * comp_gate - 1)
+
+    This design keeps the compensation strength close to the original BDCF
+    at the beginning of training, while allowing adaptive enhancement or
+    suppression during optimization.
+    """
+
     def __init__(self, align_corners=False, gamma_init=0.1):
         super().__init__()
         self.align_corners = align_corners
@@ -52,9 +69,28 @@ class GatedContextUnit(nn.Module):
 
 
 class BDCF(nn.Module):
-    def __init__(self, inc, input_dim=64):
+    """
+    BDCF: Bidirectional Dynamic Compensation Fusion Module.
+
+    Input:
+        x = [source_feature, target_feature]
+
+    Note:
+        The output spatial resolution follows the second input feature,
+        i.e., target_feature.
+
+    Main design:
+        1. Channel alignment for adjacent-scale features.
+        2. Self-gating for each branch.
+        3. Difference-aware cross-scale compensation gate.
+        4. Residual compensation modulation for stable feature injection.
+        5. Bidirectional dynamic compensation and final fusion.
+    """
+
+    def __init__(self, inc, input_dim=64, parallel=False):
         super().__init__()
 
+        self.parallel = parallel
         self.input_dim = input_dim
         hidden_dim = input_dim // 2
 
@@ -133,10 +169,11 @@ class BDCF(nn.Module):
         )
 
         # Step 6: generate compensation gate for source branch
-        # Here, the updated target branch is used to compensate the source branch,
+        # In the sequential variant the updated target compensates the source,
         # which forms a sequential bidirectional compensation process.
+        target_for_reverse = target_context if getattr(self, "parallel", False) else target_new
         target_to_source = AlignResize(
-            target_new,
+            target_for_reverse,
             size=source_context.size()[2:],
             align_corners=False
         )
@@ -145,11 +182,11 @@ class BDCF(nn.Module):
             torch.cat([source_context, target_to_source, D_s], dim=1)
         )
 
-        # Step 7: update source branch using the updated target branch
+        # Step 7: update source branch using the selected target
         source_new = self.gcu_s(
             target_feat=source_context,
             self_gate=G_s,
-            source_feat=target_new,
+            source_feat=target_for_reverse,
             source_gate=G_t,
             comp_gate=C_s
         )
